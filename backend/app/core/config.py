@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Root path direktori backend
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
@@ -20,13 +20,20 @@ class Settings(BaseSettings):
     
     # Upload Storage
     UPLOAD_DIR: str = str(BACKEND_DIR / "uploads")
+    # Keamanan citra medis: secara default JANGAN ekspos berkas citra medis via URL publik
+    ALLOW_PUBLIC_UPLOADS: bool = False
+
+    # Safety-by-Design Pipeline Settings
+    MAX_INFERENCE_RETRIES: int = 3
+    SAFETY_ENABLE_TTA_CONSISTENCY: bool = True
     
     # Environment
     ENVIRONMENT: str = "development"
 
-    class Config:
-        env_file = str(BACKEND_DIR / ".env")
-        case_sensitive = True
+    model_config = SettingsConfigDict(
+        env_file=str(BACKEND_DIR / ".env"),
+        case_sensitive=True,
+    )
 
 settings = Settings()
 

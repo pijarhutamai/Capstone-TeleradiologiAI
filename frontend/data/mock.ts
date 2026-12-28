@@ -26,6 +26,16 @@ export type Exam = {
   gender: "Laki-Laki" | "Perempuan";
   symptoms: string; // "Gejala Klinis"
   images: string[]; // "Hasil Deteksi" images
+  // Safety-by-Design fields populated by backend
+  examStatus?: string;
+  imageQualityStatus?: "PENDING" | "PASS" | "FAIL";
+  predictionStatus?: "PENDING" | "PREDICT" | "RETAKE_REQUIRED" | "ABSTAIN" | "AI_FAILED";
+  failureReason?: string | null;
+  abstainReason?: string | null;
+  recommendedAction?: string | null;
+  qualityScore?: number | null;
+  qualityIssues?: string[];
+  retakeAllowed?: boolean;
 };
 
 // Doctors for Manual Assignment (Desktop-11)

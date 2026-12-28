@@ -1,135 +1,166 @@
-import gc
-import importlib.util
-import os
-import random
-import time
-from collections import OrderedDict
+"""
+Orchestration facade for the multi-stage Safety-by-Design AI pipeline:
+  Gate 1 (IQA) -> Gate 2 (Model Preprocessing) -> Gate 3 (Inference & Uncertainty)
+  -> Gate 4 (Tri-State Selective Prediction: PREDICT | RETAKE_REQUIRED | ABSTAIN).
+
+Replaces the legacy silent random-mock fallback with deterministic, auditable
+safety gates and controlled error handling.
+"""
+
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Optional
 
-from app.core.config import settings
-from app.models.enums import DiseaseType, PredictionResult
+from app.core.safety_config import (
+    ModalityIQAConfig,
+    SelectivePredictionConfig,
+)
 from app.models.examination import Examination
-
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-
-BRAIN_TUMOR_DIR = REPO_ROOT / "Model" / "braintumor"
-BRAIN_TUMOR_MODEL_PATH = BRAIN_TUMOR_DIR / "brain_tumor_model.onnx"
-BRAIN_TUMOR_META_PATH = BRAIN_TUMOR_DIR / "brain_tumor_model_metadata.json"
-
-BONE_CANCER_DIR = REPO_ROOT / "Model" / "bonecancer"
-BONE_CANCER_MODEL_PATH = BONE_CANCER_DIR / "bone_cancer_model.onnx"
-BONE_CANCER_META_PATH = BONE_CANCER_DIR / "bone_cancer_model_metadata.json"
-
-PNEUMONIA_DIR = REPO_ROOT / "Model" / "lungpneumonia"
-PNEUMONIA_MODEL_PATH = PNEUMONIA_DIR / "pneumonia_model.onnx"
-PNEUMONIA_META_PATH = PNEUMONIA_DIR / "pneumonia_model_metadata.json"
-
-# Batas jumlah model yang disimpan di RAM secara bersamaan (default 1 agar aman di server 512MB RAM).
-# Bisa dinaikkan menjadi 3 melalui env MAX_CACHED_AI_MODELS=3 jika RAM server besar (mis. HF Spaces 16GB).
-MAX_CACHED_AI_MODELS = max(1, int(os.getenv("MAX_CACHED_AI_MODELS", "1")))
-_predictors: "OrderedDict[str, Any]" = OrderedDict()
+from app.services.ai_inference_service import (
+    InferenceExecutionError,
+    execute_model_inference,
+)
+from app.services.image_quality_service import IQAResult, assess_image_quality
+from app.services.preprocessing_service import (
+    PreprocessingError,
+    preprocess_for_model,
+)
+from app.services.selective_prediction_service import (
+    SelectivePredictionDecision,
+    build_ai_failed_decision,
+    build_retake_decision,
+    decide_selective_prediction,
+)
+from app.services.storage import resolve_safe_upload_path
+from app.services.uncertainty_service import assess_uncertainty
 
 
-def _load_predictor(cache_key: str, module_file: Path, class_name: str, model_path: Path, meta_path: Path) -> Optional[Any]:
-    if cache_key in _predictors:
-        _predictors.move_to_end(cache_key)
-        return _predictors[cache_key]
-    if not model_path.exists() or not module_file.exists():
-        return None
-
-    while len(_predictors) >= MAX_CACHED_AI_MODELS:
-        _, evicted = _predictors.popitem(last=False)
-        del evicted
-        gc.collect()
-
-    spec = importlib.util.spec_from_file_location(f"{cache_key}_predictor", module_file)
-    if spec is None or spec.loader is None:
-        return None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    cls = getattr(module, class_name)
-    instance = cls(model_path, meta_path)
-    _predictors[cache_key] = instance
-    return instance
+@dataclass
+class SafetyPipelineResult:
+    iqa: IQAResult
+    decision: SelectivePredictionDecision
+    preprocessing_summary: Optional[dict] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
 
 
-def _resolve_exam_image(examination: Examination) -> Optional[Path]:
-    candidate = Path(settings.UPLOAD_DIR) / examination.image_path
-    if candidate.is_file():
-        return candidate
-    return None
+def _resolve_active_image_path(examination: Examination) -> Optional[Path]:
+    active_img = examination.active_image
+    rel_path = active_img.image_path if active_img is not None else examination.image_path
+    return resolve_safe_upload_path(rel_path)
 
 
-def run_ai_prediction(examination: Examination) -> Dict[str, Any]:
+def run_safety_ai_pipeline(
+    examination: Examination,
+    declared_modality: Optional[str] = None,
+    iqa_config_override: Optional[ModalityIQAConfig] = None,
+    selective_config_override: Optional[SelectivePredictionConfig] = None,
+    enable_tta_consistency: Optional[bool] = None,
+) -> SafetyPipelineResult:
     """
-    Menjalankan proses prediksi AI nyata untuk seluruh 3 penyakit:
-    - brain_tumor : PyTorch ResNet18 (Model/braintumor/brain_tumor_model.pt)
-    - bone_cancer : PyTorch EfficientNet-B0 (Model/bonecancer/bone_cancer_model.pt)
-    - pneumonia   : PyTorch ResNet50 (Model/lungpneumonia/pneumonia_model.pt)
-    Menyertakan fallback simulasi jika file weight tidak ditemukan.
+    Execute the complete Gate 1 -> Gate 2 -> Gate 3 -> Gate 4 safety pipeline
+    on the examination's active image.
     """
-    disease = examination.disease_type
-    image_file = _resolve_exam_image(examination)
-
-    predictor = None
-    if disease == DiseaseType.brain_tumor:
-        predictor = _load_predictor(
-            "brain_tumor",
-            BRAIN_TUMOR_DIR / "predictor.py",
-            "BrainTumorPredictor",
-            BRAIN_TUMOR_MODEL_PATH,
-            BRAIN_TUMOR_META_PATH,
+    image_file = _resolve_active_image_path(examination)
+    if image_file is None:
+        # Missing/unreadable image triggers Gate 1 CORRUPTED_IMAGE -> RETAKE_REQUIRED
+        iqa = assess_image_quality(
+            image_input=b"",
+            disease_type=examination.disease_type,
+            declared_modality=declared_modality,
+            config_override=iqa_config_override,
         )
-    elif disease == DiseaseType.bone_cancer:
-        predictor = _load_predictor(
-            "bone_cancer",
-            BONE_CANCER_DIR / "predictor.py",
-            "BoneCancerPredictor",
-            BONE_CANCER_MODEL_PATH,
-            BONE_CANCER_META_PATH,
-        )
-    elif disease == DiseaseType.pneumonia:
-        predictor = _load_predictor(
-            "pneumonia",
-            PNEUMONIA_DIR / "predictor.py",
-            "PneumoniaPredictor",
-            PNEUMONIA_MODEL_PATH,
-            PNEUMONIA_META_PATH,
+        return SafetyPipelineResult(
+            iqa=iqa,
+            decision=build_retake_decision(iqa),
+            error_code="IMAGE_NOT_FOUND",
+            error_message="Berkas citra aktif tidak ditemukan di penyimpanan aman.",
         )
 
-    if predictor is not None and image_file is not None:
-        pred = predictor.predict(image_file)
-        return {
-            "model_version": pred["model_version"],
-            "predicted_result": PredictionResult.positive if pred["is_positive"] else PredictionResult.negative,
-            "probability": pred["probability"],
-            "inference_ms": pred["inference_ms"],
-        }
+    # GATE 1: Deterministic Image Quality Assessment
+    active_img = examination.active_image
+    effective_declared_modality = declared_modality or (
+        active_img.declared_modality if active_img is not None else None
+    )
+    iqa = assess_image_quality(
+        image_input=image_file,
+        disease_type=examination.disease_type,
+        declared_modality=effective_declared_modality,
+        config_override=iqa_config_override,
+    )
+    if not iqa.allow_inference:
+        return SafetyPipelineResult(
+            iqa=iqa,
+            decision=build_retake_decision(iqa),
+        )
 
-    # Fallback simulasi hanya jika file weight/gambar tidak tersedia
-    start_time = time.time()
-    time.sleep(random.uniform(0.3, 0.7))
+    # GATE 2: Model-Specific Preprocessing & Tensor Validation
+    try:
+        preprocessed = preprocess_for_model(
+            image_input=image_file,
+            disease_type=examination.disease_type,
+        )
+    except PreprocessingError as exc:
+        return SafetyPipelineResult(
+            iqa=iqa,
+            decision=build_ai_failed_decision(exc.code, exc.message),
+            error_code=exc.code,
+            error_message=exc.message,
+        )
 
-    if disease == DiseaseType.bone_cancer:
-        version = "efficientnet-b0-mock-v1.0"
-        is_pos = random.random() > 0.4
-        prob = round(random.uniform(0.85, 0.97) if is_pos else random.uniform(0.88, 0.99), 4)
-    elif disease == DiseaseType.pneumonia:
-        version = "resnet50-mock-v1.0"
-        is_pos = random.random() > 0.35
-        prob = round(random.uniform(0.83, 0.96) if is_pos else random.uniform(0.86, 0.98), 4)
-    else:
-        version = "resnet18-mock-v1.0"
-        is_pos = random.random() > 0.45
-        prob = round(random.uniform(0.84, 0.95) if is_pos else random.uniform(0.87, 0.98), 4)
+    # GATE 3a: Model Execution
+    try:
+        raw_output = execute_model_inference(
+            preprocessed=preprocessed,
+            enable_tta_consistency=enable_tta_consistency,
+        )
+    except InferenceExecutionError as exc:
+        return SafetyPipelineResult(
+            iqa=iqa,
+            decision=build_ai_failed_decision(exc.code, exc.message),
+            preprocessing_summary=preprocessed.validation_summary,
+            error_code=exc.code,
+            error_message=exc.message,
+        )
 
-    result = PredictionResult.positive if is_pos else PredictionResult.negative
-    duration_ms = int((time.time() - start_time) * 1000)
+    # GATE 3b: Output Validity & Uncertainty Assessment
+    uncertainty = assess_uncertainty(
+        raw_output=raw_output,
+        config_override=selective_config_override,
+    )
 
+    # GATE 4: Tri-State Selective Prediction
+    decision = decide_selective_prediction(
+        iqa_result=iqa,
+        raw_output=raw_output,
+        uncertainty=uncertainty,
+    )
+
+    return SafetyPipelineResult(
+        iqa=iqa,
+        decision=decision,
+        preprocessing_summary=preprocessed.validation_summary,
+    )
+
+
+def run_ai_prediction(examination: Examination) -> dict:
+    """
+    Backwards-compatible wrapper around run_safety_ai_pipeline returning a summary dict.
+    """
+    result = run_safety_ai_pipeline(examination)
     return {
-        "model_version": version,
-        "predicted_result": result,
-        "probability": prob,
-        "inference_ms": duration_ms,
+        "iqa": result.iqa,
+        "decision": result.decision,
+        "prediction_status": result.decision.prediction_status,
+        "model_version": result.decision.model_version,
+        "predicted_result": result.decision.predicted_result,
+        "probability": result.decision.probability,
+        "raw_probability": result.decision.raw_probability,
+        "uncertainty_score": result.decision.uncertainty_score,
+        "uncertainty_details": result.decision.uncertainty_details,
+        "abstain_reason": result.decision.abstain_reason,
+        "inference_ms": result.decision.inference_ms,
+        "requires_radiologist_review": result.decision.requires_radiologist_review,
+        "error_code": result.error_code,
+        "error_message": result.error_message,
     }

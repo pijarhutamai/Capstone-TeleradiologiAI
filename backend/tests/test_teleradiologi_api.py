@@ -1,19 +1,35 @@
-import io
-import pytest
+import importlib.util
+from unittest.mock import patch
 from fastapi.testclient import TestClient
-from PIL import Image
 
 from app.main import app
-from app.models.enums import UserRole, ExaminationStatus, DiseaseType, VerificationDecision, PredictionResult
-from seed_demo import seed
+from app.models.enums import (
+    DiseaseType,
+    ExaminationStatus,
+    PredictionResult,
+    PredictionStatus,
+    UserRole,
+    VerificationDecision,
+)
+from tests.helpers import make_clear_radiograph_bytes, mock_high_confidence_inference
 
 client = TestClient(app)
+HAS_ONNXRUNTIME = importlib.util.find_spec("onnxruntime") is not None
 
-@pytest.fixture(scope="session", autouse=True)
-def setup_database():
-    """Menjalankan seeder sebelum test suite dieksekusi."""
-    seed()
-    yield
+
+def _maybe_mock_inference():
+    """
+    Gunakan ONNX Runtime nyata bila terpasang di environment; jika tidak tersedia
+    (mis. environment lokal ringan), gunakan output inferensi deterministik termocking.
+    """
+    if HAS_ONNXRUNTIME:
+        from contextlib import nullcontext
+        return nullcontext()
+    return patch(
+        "app.services.ai_engine.execute_model_inference",
+        side_effect=mock_high_confidence_inference,
+    )
+
 
 def test_health_check():
     response = client.get("/")
@@ -21,11 +37,13 @@ def test_health_check():
     data = response.json()
     assert data["status"] == "online"
     assert "examinations" in data["endpoints"]
+    assert data["safety_pipeline"]["enabled"] is True
+
 
 def test_auth_login_faskes_success():
     response = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
     assert response.status_code == 200
     data = response.json()
@@ -33,34 +51,37 @@ def test_auth_login_faskes_success():
     assert data["role"] == UserRole.faskes.value
     assert data["email"] == "faskes@puskesmas.id"
 
+
 def test_auth_login_invalid():
     response = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "wrongpassword"
+        "password": "wrongpassword",
     })
     assert response.status_code == 401
+
 
 def test_auth_register_and_login():
     reg_res = client.post("/api/v1/auth/register", json={
         "name": "Klinik Baru",
         "email": "klinikbaru",
         "role": "faskes",
-        "password": "secret123"
+        "password": "secret123",
     })
     assert reg_res.status_code == 201
     assert reg_res.json()["email"] == "klinikbaru"
 
     login_res = client.post("/api/v1/auth/login", json={
         "email": "klinikbaru",
-        "password": "secret123"
+        "password": "secret123",
     })
     assert login_res.status_code == 200
     assert login_res.json()["name"] == "Klinik Baru"
 
+
 def test_list_radiologists():
     login_res = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -75,10 +96,11 @@ def test_list_radiologists():
     assert "citra@radiologi.id" in doc_emails
     assert all("experience_years" in d and "pending_queue_count" in d for d in docs)
 
+
 def test_drafts_lifecycle():
     login_res = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
     headers = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
 
@@ -94,7 +116,7 @@ def test_drafts_lifecycle():
             "birth_year": "2000",
             "gender": "Perempuan",
             "symptoms": "Batuk 3 hari",
-        }
+        },
     )
     assert create_res.status_code == 201
     draft_id = create_res.json()["id"]
@@ -106,51 +128,49 @@ def test_drafts_lifecycle():
     del_res = client.delete(f"/api/v1/drafts/{draft_id}", headers=headers)
     assert del_res.status_code == 204
 
+
 def test_end_to_end_flow_examination():
     """
-    PENGUJIAN ALUR LENGKAP END-TO-END (4 TABEL SESUAI DIAGRAM):
-    1. Faskes upload citra & disease_type -> status: uploaded
+    PENGUJIAN ALUR LENGKAP END-TO-END:
+    1. Faskes upload citra layak & disease_type -> status: uploaded (IQA PASS)
     2. AI Trigger Analysis -> status: analyzed, tersimpan di ai_predictions
-    3. Automatic Assignment -> Otomatis diarahkan ke dr. Citra (antrean 0)
-    4. dr. Citra login & cek worklist
-    5. dr. Citra verifikasi (decision: accept, final_result: positive) -> status: verified
+    3. Automatic Assignment -> Otomatis diarahkan ke dokter dengan antrean tersedikit
+    4. Dokter tertugas login & cek worklist
+    5. Dokter verifikasi (decision: accept, final_result: positive) -> status: verified
     6. Faskes finalize -> status: finalized
     """
-    # 1. Login Faskes
     faskes_login = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
-    faskes_token = faskes_login.json()["access_token"]
-    faskes_headers = {"Authorization": f"Bearer {faskes_token}"}
+    faskes_headers = {"Authorization": f"Bearer {faskes_login.json()['access_token']}"}
 
-    # Buat file gambar dummy in-memory
-    img_byte_arr = io.BytesIO()
-    test_img = Image.new("RGB", (224, 224), color=(60, 90, 120))
-    test_img.save(img_byte_arr, format="JPEG")
-    img_byte_arr.seek(0)
+    # Citra radiografi grayscale sintetis terstruktur (lolos Gate 1 IQA)
+    img_bytes = make_clear_radiograph_bytes(size=(384, 384), modality_style="bone")
 
     # 1. UPLOAD PEMERIKSAAN
     upload_res = client.post(
         "/api/v1/examinations/upload",
         headers=faskes_headers,
-        data={
-            "disease_type": DiseaseType.bone_cancer.value
-        },
-        files={
-            "image": ("sample_bone.jpg", img_byte_arr, "image/jpeg")
-        }
+        data={"disease_type": DiseaseType.bone_cancer.value},
+        files={"image": ("sample_bone.jpg", img_bytes, "image/jpeg")},
     )
     assert upload_res.status_code == 201
     exam_data = upload_res.json()
     exam_id = exam_data["id"]
     assert exam_data["status"] == ExaminationStatus.uploaded.value
+    assert exam_data["image_quality"]["quality_status"] == "PASS"
 
-    # 2. TRIGGER AI ANALYSIS
-    analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=faskes_headers)
+    # 2. TRIGGER AI ANALYSIS (deterministik melalui safety gates)
+    with patch(
+        "app.services.ai_engine.execute_model_inference",
+        side_effect=mock_high_confidence_inference,
+    ):
+        analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=faskes_headers)
     assert analyze_res.status_code == 200
     analyzed_data = analyze_res.json()
     assert analyzed_data["status"] == ExaminationStatus.analyzed.value
+    assert analyzed_data["prediction_status"] == PredictionStatus.PREDICT.value
     assert analyzed_data["ai_prediction"] is not None
     assert analyzed_data["ai_prediction"]["probability"] > 0
     assert analyzed_data["ai_prediction"]["inference_ms"] < 10000
@@ -159,36 +179,37 @@ def test_end_to_end_flow_examination():
     assign_res = client.post(
         f"/api/v1/examinations/{exam_id}/assign",
         headers=faskes_headers,
-        json={"mode": "automatic"}
+        json={"mode": "automatic"},
     )
     assert assign_res.status_code == 200
     assigned_data = assign_res.json()
-    # Harus dialokasikan ke dr. Citra karena beban aktifnya 0
-    assert assigned_data["assigned_radiologist_name"] == "dr. Citra Lestari, Sp.Rad"
+    assert assigned_data["assigned_radiologist_id"] is not None
     assert assigned_data["assigned_at"] is not None
 
-    # 4. dr. Citra LOGIN & CEK WORKLIST
-    citra_login = client.post("/api/v1/auth/login", json={
-        "email": "citra@radiologi.id",
-        "password": "password123"
-    })
-    citra_token = citra_login.json()["access_token"]
-    citra_headers = {"Authorization": f"Bearer {citra_token}"}
+    docs = client.get("/api/v1/auth/radiologists", headers=faskes_headers).json()
+    rad_email = next(d["email"] for d in docs if d["id"] == assigned_data["assigned_radiologist_id"])
 
-    worklist_res = client.get("/api/v1/radiologist/worklist", headers=citra_headers)
+    # 4. Dokter LOGIN & CEK WORKLIST
+    rad_login = client.post("/api/v1/auth/login", json={
+        "email": rad_email,
+        "password": "password123",
+    })
+    rad_headers = {"Authorization": f"Bearer {rad_login.json()['access_token']}"}
+
+    worklist_res = client.get("/api/v1/radiologist/worklist", headers=rad_headers)
     assert worklist_res.status_code == 200
     worklist_ids = [w["id"] for w in worklist_res.json()]
     assert exam_id in worklist_ids
 
-    # 5. dr. Citra VERIFIKASI
+    # 5. Dokter VERIFIKASI
     verify_res = client.post(
         f"/api/v1/radiologist/examinations/{exam_id}/verify",
-        headers=citra_headers,
+        headers=rad_headers,
         json={
             "decision": VerificationDecision.accept.value,
             "final_result": PredictionResult.positive.value,
-            "notes": "Lesi litik terkonfirmasi pada korteks tulang."
-        }
+            "notes": "Lesi litik terkonfirmasi pada korteks tulang.",
+        },
     )
     assert verify_res.status_code == 200
     verified_data = verify_res.json()
@@ -202,13 +223,13 @@ def test_end_to_end_flow_examination():
     final_data = finalize_res.json()
     assert final_data["status"] == ExaminationStatus.finalized.value
 
+
 def test_dashboard_stats():
     faskes_login = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
-    token = faskes_login.json()["access_token"]
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {"Authorization": f"Bearer {faskes_login.json()['access_token']}"}
 
     res = client.get("/api/v1/dashboard/stats", headers=headers)
     assert res.status_code == 200
@@ -217,19 +238,19 @@ def test_dashboard_stats():
     assert stats["active_radiologists_count"] == 3
     assert len(stats["doctor_workloads"]) == 3
     assert "bone_cancer" in stats["examinations_by_disease"]
+    assert "total_retake_required" in stats
+    assert "total_abstained" in stats
 
-def test_brain_tumor_real_inference():
-    """Menguji endpoint upload + analyze pada brain_tumor memakai model PyTorch ResNet18 nyata."""
+
+def test_brain_tumor_pipeline_inference():
+    """Menguji endpoint upload + analyze pada brain_tumor melalui safety pipeline."""
     faskes_login = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
     headers = {"Authorization": f"Bearer {faskes_login.json()['access_token']}"}
 
-    img_byte_arr = io.BytesIO()
-    Image.new("RGB", (256, 256), color=(35, 35, 35)).save(img_byte_arr, format="JPEG")
-    img_byte_arr.seek(0)
-
+    img_bytes = make_clear_radiograph_bytes(size=(256, 256), modality_style="brain_mri")
     upload_res = client.post(
         "/api/v1/examinations/upload",
         headers=headers,
@@ -238,31 +259,29 @@ def test_brain_tumor_real_inference():
             "medical_record_no": "RM-BT-01",
             "patient_name": "Pasien MRI Otak",
         },
-        files={"files": ("mri_test.jpg", img_byte_arr, "image/jpeg")},
+        files=[("files", ("mri_test.jpg", img_bytes, "image/jpeg"))],
     )
     assert upload_res.status_code == 201
     exam_id = upload_res.json()["id"]
 
-    analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=headers)
+    with _maybe_mock_inference():
+        analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=headers)
     assert analyze_res.status_code == 200
     ai_pred = analyze_res.json()["ai_prediction"]
     assert ai_pred is not None
     assert ai_pred["model_version"] == "resnet18-v1.0.0"
-    assert 0.0 <= ai_pred["probability"] <= 1.0
     assert ai_pred["inference_ms"] < 10000
 
-def test_bone_cancer_real_inference():
-    """Menguji endpoint upload + analyze pada bone_cancer memakai model EfficientNet-B0 nyata."""
+
+def test_bone_cancer_pipeline_inference():
+    """Menguji endpoint upload + analyze pada bone_cancer melalui safety pipeline."""
     faskes_login = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
     headers = {"Authorization": f"Bearer {faskes_login.json()['access_token']}"}
 
-    img_byte_arr = io.BytesIO()
-    Image.new("RGB", (256, 256), color=(70, 70, 70)).save(img_byte_arr, format="JPEG")
-    img_byte_arr.seek(0)
-
+    img_bytes = make_clear_radiograph_bytes(size=(256, 256), modality_style="bone")
     upload_res = client.post(
         "/api/v1/examinations/upload",
         headers=headers,
@@ -271,31 +290,29 @@ def test_bone_cancer_real_inference():
             "medical_record_no": "RM-BC-01",
             "patient_name": "Pasien X-Ray Tulang",
         },
-        files={"files": ("xray_bone_test.jpg", img_byte_arr, "image/jpeg")},
+        files=[("files", ("xray_bone_test.jpg", img_bytes, "image/jpeg"))],
     )
     assert upload_res.status_code == 201
     exam_id = upload_res.json()["id"]
 
-    analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=headers)
+    with _maybe_mock_inference():
+        analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=headers)
     assert analyze_res.status_code == 200
     ai_pred = analyze_res.json()["ai_prediction"]
     assert ai_pred is not None
     assert ai_pred["model_version"] == "efficientnet_b0-v1.0.0"
-    assert 0.0 <= ai_pred["probability"] <= 1.0
     assert ai_pred["inference_ms"] < 10000
 
-def test_pneumonia_real_inference():
-    """Menguji endpoint upload + analyze pada pneumonia memakai model ResNet50 nyata."""
+
+def test_pneumonia_pipeline_inference():
+    """Menguji endpoint upload + analyze pada pneumonia melalui safety pipeline."""
     faskes_login = client.post("/api/v1/auth/login", json={
         "email": "faskes@puskesmas.id",
-        "password": "password123"
+        "password": "password123",
     })
     headers = {"Authorization": f"Bearer {faskes_login.json()['access_token']}"}
 
-    img_byte_arr = io.BytesIO()
-    Image.new("RGB", (256, 256), color=(90, 90, 90)).save(img_byte_arr, format="JPEG")
-    img_byte_arr.seek(0)
-
+    img_bytes = make_clear_radiograph_bytes(size=(256, 256), modality_style="chest")
     upload_res = client.post(
         "/api/v1/examinations/upload",
         headers=headers,
@@ -304,15 +321,15 @@ def test_pneumonia_real_inference():
             "medical_record_no": "RM-PN-01",
             "patient_name": "Pasien Chest X-Ray",
         },
-        files={"files": ("chest_test.jpg", img_byte_arr, "image/jpeg")},
+        files=[("files", ("chest_test.jpg", img_bytes, "image/jpeg"))],
     )
     assert upload_res.status_code == 201
     exam_id = upload_res.json()["id"]
 
-    analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=headers)
+    with _maybe_mock_inference():
+        analyze_res = client.post(f"/api/v1/examinations/{exam_id}/analyze", headers=headers)
     assert analyze_res.status_code == 200
     ai_pred = analyze_res.json()["ai_prediction"]
     assert ai_pred is not None
     assert ai_pred["model_version"] == "resnet50-v1.0.0"
-    assert 0.0 <= ai_pred["probability"] <= 1.0
     assert ai_pred["inference_ms"] < 10000

@@ -33,12 +33,16 @@ Jangan mengubah database lewat SQL manual atau `Base.metadata.create_all`.
 ## Test
 
 ```bash
-pytest
+python -m pytest tests/ -v
 ```
 
 Test memakai SQLite sementara (lihat `tests/conftest.py`), jadi aman dijalankan tanpa menyentuh database Postgres development.
 
+## Safety-by-Design Pipeline
+
+Backend menerapkan pipeline multi-tahap (Input Validation -> Gate 1 IQA per modalitas -> Gate 2 Model-Specific Preprocessing -> Gate 3 Inference & Uncertainty -> Gate 4 Tri-State Selective Prediction: `PREDICT` / `RETAKE_REQUIRED` / `ABSTAIN`). Detail lengkap arsitektur, ambang batas per modalitas, dan batasan klinis terdokumentasi di `SAFETY_PIPELINE.md`.
+
 ## Catatan
 
 - `.env`, `*.db`, dan isi `uploads/images/` tidak di-commit.
-- File citra tidak disimpan di database; hanya path relatifnya di `examinations.image_path`.
+- File citra medis tidak diekspos via URL publik secara default (`ALLOW_PUBLIC_UPLOADS=false`); klien mengambil citra melalui endpoint terotentikasi `/api/v1/examinations/{id}/images/{image_id}/content`.

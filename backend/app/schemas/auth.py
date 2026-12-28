@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from app.models.enums import UserRole
 
 
@@ -32,8 +32,7 @@ class UserOut(BaseModel):
     role: UserRole
     experience_years: int = 1
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class RadiologistOut(UserOut):

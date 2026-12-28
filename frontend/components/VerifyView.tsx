@@ -8,6 +8,7 @@ import ImageViewer from "@/components/ImageViewer";
 import { InfoBox, InfoRow } from "@/components/InfoBox";
 import { useRadiologistExams, useVerification } from "@/components/VerificationProvider";
 import { examTypes } from "@/data/mock";
+import { formatAbstainReason, formatAiSummary } from "@/lib/mappers";
 
 // Radiologi verify page. Figma: Desktop-29 243:3136 (nothing chosen), Desktop-30 243:3983 (Tolak chosen, reason filled).
 // Verified cases (opened from Riwayat, or after Konfirmasi) show the same page read-only.
@@ -23,18 +24,19 @@ export default function VerifyView({ id }: { id: string }) {
   const examLabel = examTypes.find((t) => t.slug === exam.type)!.label;
   const result = (positive: boolean) => (positive ? examLabel : `Bukan ${examLabel}`);
   const readOnly = !!exam.verifiedAt;
+  const isAbstain = exam.predictionStatus === "ABSTAIN";
 
   // The radiologist's result (true = disease present). Terima/Tolak and the Keputusan Radiologi menu set the same value.
   const [decision, setDecision] = useState(exam.verdictPositive);
   const [note, setNote] = useState(exam.note ?? "");
   const [menuOpen, setMenuOpen] = useState(false);
-  const accepted = decision === null ? null : decision === exam.aiPositive;
+  const accepted = isAbstain ? false : decision === null ? null : decision === exam.aiPositive;
   const [year, month, day] = exam.birthDate.split("-");
 
   const confirm = async () => {
     if (decision === null) return;
     await verify(exam.id, {
-      decision: decision === exam.aiPositive ? "accept" : "reject",
+      decision: isAbstain ? "modify" : decision === exam.aiPositive ? "accept" : "reject",
       finalResult: decision,
       notes: note.trim() || "-",
     });
@@ -104,17 +106,22 @@ export default function VerifyView({ id }: { id: string }) {
             <div className={`${panel} flex h-[435px] flex-col gap-3`}>
               <InfoBox>
                 <InfoRow label="Status">{readOnly ? "Terverifikasi" : "Menunggu Verifikasi"}</InfoRow>
-                <InfoRow label="Hasil Analisis AI">
-                  {result(exam.aiPositive)} | {exam.aiScore}%
-                </InfoRow>
+                <InfoRow label="Hasil Analisis AI">{formatAiSummary(exam, examLabel)}</InfoRow>
+                {isAbstain && (
+                  <p className="text-b4 text-secondary-1000">
+                    {formatAbstainReason(exam.abstainReason)}. ABSTAIN bukan hasil negatif — lakukan telaah klinis mandiri.
+                  </p>
+                )}
               </InfoBox>
-              <div className="flex flex-col gap-1">
-                <span className={label}>Verifikasi</span>
-                <div className="flex w-full max-w-[300px] gap-2">
-                  {choice(true)}
-                  {choice(false)}
+              {!isAbstain && (
+                <div className="flex flex-col gap-1">
+                  <span className={label}>Verifikasi</span>
+                  <div className="flex w-full max-w-[300px] gap-2">
+                    {choice(true)}
+                    {choice(false)}
+                  </div>
                 </div>
-              </div>
+              )}
               <div className="flex flex-col gap-1">
                 <span className={label}>Keputusan Radiologi</span>
                 <div className="relative">
@@ -150,9 +157,9 @@ export default function VerifyView({ id }: { id: string }) {
                 </div>
               </div>
               <label className="flex flex-1 flex-col gap-1">
-                <span className={label}>Alasan Modifikasi</span>
+                <span className={label}>{isAbstain ? "Catatan Telaah Klinis (Wajib)" : "Alasan Modifikasi"}</span>
                 <textarea
-                  placeholder="Alasan Modifikasi"
+                  placeholder={isAbstain ? "Tuliskan hasil telaah klinis radiologi..." : "Alasan Modifikasi"}
                   value={note}
                   readOnly={readOnly}
                   onChange={(e) => setNote(e.target.value)}

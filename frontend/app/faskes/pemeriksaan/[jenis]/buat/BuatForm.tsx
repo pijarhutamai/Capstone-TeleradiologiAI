@@ -7,7 +7,7 @@ import Button from "@/components/Button";
 import { useDrafts } from "@/components/DraftProvider";
 import { field, label } from "@/components/fieldStyles";
 import Modal from "@/components/Modal";
-import { formatExamId, type BackendExam } from "@/lib/mappers";
+import { extractApiErrorMessage, formatExamId, type BackendExam } from "@/lib/mappers";
 
 const panel = "rounded-lg border border-neutral-300 p-3";
 
@@ -121,16 +121,19 @@ export default function BuatForm({ type, draftsHref }: Props) {
       const uploadRes = await fetch("/api/backend/examinations/upload", { method: "POST", body: fd });
       const uploadBody = await uploadRes.json().catch(() => ({}));
       if (!uploadRes.ok) {
-        throw new Error(typeof uploadBody.detail === "string" ? uploadBody.detail : "Gagal mengunggah citra medis");
+        throw new Error(extractApiErrorMessage(uploadBody.detail, "Gagal mengunggah citra medis"));
       }
 
       setProgress(65);
       const created = uploadBody as BackendExam;
 
-      const analyzeRes = await fetch(`/api/backend/examinations/${created.id}/analyze`, { method: "POST" });
-      const analyzeBody = await analyzeRes.json().catch(() => ({}));
-      if (!analyzeRes.ok) {
-        throw new Error(typeof analyzeBody.detail === "string" ? analyzeBody.detail : "Gagal menjalankan analisis AI");
+      // Jika Gate 1 IQA langsung menandai RETAKE_REQUIRED, arahkan ke halaman detail untuk instruksi retake
+      if (created.status !== "retake_required" && created.prediction_status !== "RETAKE_REQUIRED") {
+        const analyzeRes = await fetch(`/api/backend/examinations/${created.id}/analyze`, { method: "POST" });
+        const analyzeBody = await analyzeRes.json().catch(() => ({}));
+        if (!analyzeRes.ok) {
+          throw new Error(extractApiErrorMessage(analyzeBody.detail, "Gagal menjalankan analisis AI"));
+        }
       }
 
       setProgress(100);

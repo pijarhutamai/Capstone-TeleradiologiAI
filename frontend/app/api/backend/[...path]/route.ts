@@ -35,6 +35,17 @@ async function forward(req: NextRequest, context: { params: Promise<{ path: stri
     }
 
     const resType = upstream.headers.get("content-type") ?? "application/json";
+    if (resType.startsWith("image/") || resType.startsWith("application/octet-stream")) {
+      const bin = await upstream.arrayBuffer();
+      return new NextResponse(bin, {
+        status: upstream.status,
+        headers: {
+          "Content-Type": resType,
+          "Cache-Control": "private, no-store",
+        },
+      });
+    }
+
     const text = await upstream.text();
     return new NextResponse(text, {
       status: upstream.status,

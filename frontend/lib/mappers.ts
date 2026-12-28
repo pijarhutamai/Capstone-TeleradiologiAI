@@ -30,6 +30,9 @@ export type BackendDraft = {
   saved_at: string;
 };
 
+export type PredictionStatusType = "PENDING" | "PREDICT" | "RETAKE_REQUIRED" | "ABSTAIN" | "AI_FAILED";
+export type ImageQualityStatusType = "PENDING" | "PASS" | "FAIL";
+
 export type BackendExam = {
   id: number;
   disease_type: "pneumonia" | "bone_cancer" | "brain_tumor";
@@ -41,7 +44,20 @@ export type BackendExam = {
   assignment_mode?: string | null;
   image_path: string;
   images?: string[];
-  status: "uploaded" | "analyzed" | "verified" | "finalized";
+  status:
+    | "uploaded"
+    | "processing"
+    | "retake_required"
+    | "ai_failed"
+    | "analyzed"
+    | "assignment_pending"
+    | "verified"
+    | "finalized";
+  image_quality_status?: ImageQualityStatusType;
+  prediction_status?: PredictionStatusType;
+  failure_reason?: string | null;
+  abstain_reason?: string | null;
+  retake_allowed?: boolean;
   uploaded_by: number;
   uploader_name?: string | null;
   assigned_radiologist_id?: number | null;
@@ -56,10 +72,33 @@ export type BackendExam = {
   decision?: "accept" | "reject" | "modify" | null;
   notes?: string | null;
   verified_at?: string | null;
+  // Field Safety-by-Design pada ExaminationDetailOut
+  image_quality?: {
+    status?: ImageQualityStatusType;
+    quality_status?: ImageQualityStatusType;
+    quality_score?: number | null;
+    failure_reason?: string | null;
+    recommended_action?: string | null;
+    retake_instruction?: string | null;
+    allow_inference?: boolean;
+    issues?: { code?: string; message?: string; severity?: string }[];
+  } | null;
+  ai_result?: {
+    prediction_status: PredictionStatusType;
+    predicted_result?: "positive" | "negative" | null;
+    probability?: number | null;
+    abstain_reason?: string | null;
+    failure_reason?: string | null;
+    recommended_action?: string | null;
+    requires_radiologist_review?: boolean;
+    decision_notice?: string | null;
+  } | null;
   // Field bersarang pada ExaminationDetailOut
   ai_prediction?: {
-    predicted_result: "positive" | "negative";
-    probability: number;
+    prediction_status?: PredictionStatusType;
+    predicted_result: "positive" | "negative" | null;
+    probability: number | null;
+    abstain_reason?: string | null;
     inference_ms: number;
     model_version: string;
   } | null;
@@ -84,6 +123,62 @@ const BACKEND_TO_SLUG: Record<string, string> = {
   brain_tumor: "tumor-otak",
 };
 
+const FAILURE_REASON_LABELS: Record<string, string> = {
+  IMAGE_TOO_BLURRY: "Citra terlalu buram / kurang tajam",
+  IMAGE_TOO_DARK: "Citra terlalu gelap (underexposed)",
+  IMAGE_OVEREXPOSED: "Citra terlalu terang / silau (overexposed)",
+  INSUFFICIENT_RESOLUTION: "Resolusi citra terlalu rendah",
+  CORRUPTED_IMAGE: "Berkas citra rusak atau tidak dapat dibaca",
+  UNSUPPORTED_FORMAT: "Format berkas tidak didukung (gunakan JPG, JPEG, PNG, atau BMP)",
+  INVALID_IMAGE_DIMENSIONS: "Dimensi atau rasio aspek citra tidak valid",
+  MODALITY_MISMATCH: "Modalitas citra tidak sesuai dengan jenis pemeriksaan",
+  LOW_CONTRAST: "Kontras citra terlalu rendah",
+  SEVERE_ARTIFACTS: "Terdeteksi artefak atau degradasi visual berat",
+};
+
+const ABSTAIN_REASON_LABELS: Record<string, string> = {
+  LOW_CONFIDENCE: "Tingkat keyakinan model berada di bawah ambang aman",
+  HIGH_UNCERTAINTY: "Ketidakpastian atau inkonsistensi prediksi model terlalu tinggi",
+  INVALID_MODEL_OUTPUT: "Output model tidak valid untuk ditampilkan",
+};
+
+export function formatFailureReason(code?: string | null): string {
+  if (!code) return "Kualitas citra tidak memenuhi standar teknis";
+  return FAILURE_REASON_LABELS[code] ?? code.replaceAll("_", " ");
+}
+
+export function formatAbstainReason(code?: string | null): string {
+  if (!code) return "Model AI tidak cukup yakin untuk memberikan prediksi";
+  return ABSTAIN_REASON_LABELS[code] ?? code.replaceAll("_", " ");
+}
+
+export function extractApiErrorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === "string" && detail.trim()) return detail;
+  if (detail && typeof detail === "object") {
+    const obj = detail as { message?: unknown; failure_reason?: unknown };
+    if (typeof obj.message === "string" && obj.message.trim()) return obj.message;
+    if (typeof obj.failure_reason === "string") return formatFailureReason(obj.failure_reason);
+  }
+  return fallback;
+}
+
+export function formatAiSummary(exam: Exam, examLabel: string): string {
+  if (exam.predictionStatus === "RETAKE_REQUIRED" || exam.examStatus === "retake_required") {
+    return "Perlu Retake Citra";
+  }
+  if (exam.predictionStatus === "ABSTAIN") {
+    return "Belum Konklusif (ABSTAIN)";
+  }
+  if (exam.predictionStatus === "AI_FAILED" || exam.examStatus === "ai_failed") {
+    return "Analisis AI Gagal";
+  }
+  if (exam.predictionStatus === "PENDING" && exam.examStatus === "uploaded") {
+    return "Menunggu Analisis AI";
+  }
+  const label = exam.aiPositive ? examLabel : `Bukan ${examLabel}`;
+  return `${label} | ${exam.aiScore}%`;
+}
+
 export function slugToBackendDisease(slug: string): BackendExam["disease_type"] {
   return SLUG_TO_BACKEND[slug] ?? "pneumonia";
 }
@@ -104,10 +199,35 @@ export function parseExamId(idOrCode: string): number {
   return match ? Number.parseInt(match[1], 10) : Number.NaN;
 }
 
+function toProxiedImageUrl(url: string): string {
+  if (url.startsWith("/api/v1/")) {
+    return `/api/backend/${url.slice("/api/v1/".length)}`;
+  }
+  return url;
+}
+
 export function mapBackendExamToUi(raw: BackendExam): Exam {
   const slug = backendDiseaseToSlug(raw.disease_type);
-  const predicted = raw.ai_prediction?.predicted_result ?? raw.predicted_result ?? "negative";
-  const probability = raw.ai_prediction?.probability ?? raw.ai_probability ?? 0;
+  const predictionStatus: PredictionStatusType =
+    raw.ai_result?.prediction_status ??
+    raw.ai_prediction?.prediction_status ??
+    raw.prediction_status ??
+    (raw.status === "retake_required"
+      ? "RETAKE_REQUIRED"
+      : raw.status === "ai_failed"
+        ? "AI_FAILED"
+        : raw.ai_prediction || raw.predicted_result
+          ? "PREDICT"
+          : "PENDING");
+
+  const imageQualityStatus: ImageQualityStatusType =
+    raw.image_quality?.quality_status ??
+    raw.image_quality?.status ??
+    raw.image_quality_status ??
+    (predictionStatus === "RETAKE_REQUIRED" ? "FAIL" : "PASS");
+
+  const predictedRaw = raw.ai_result?.predicted_result ?? raw.ai_prediction?.predicted_result ?? raw.predicted_result ?? null;
+  const probRaw = raw.ai_result?.probability ?? raw.ai_prediction?.probability ?? raw.ai_probability ?? null;
   const verifResult = raw.verification?.final_result ?? raw.final_result ?? null;
   const verifAt = raw.verification?.verified_at ?? raw.verified_at ?? null;
   const verifNote = raw.verification?.notes ?? raw.notes ?? null;
@@ -115,12 +235,16 @@ export function mapBackendExamToUi(raw: BackendExam): Exam {
   const isVerified = verifAt !== null || raw.status === "verified" || raw.status === "finalized";
   const autoAssigned = raw.assignment_mode === "automatic";
 
-  const images =
+  const rawImages =
     raw.images && raw.images.length > 0
       ? raw.images
       : raw.image_path
         ? [raw.image_path]
         : ["/sample/xray.jpg"];
+
+  const qualityIssues = (raw.image_quality?.issues ?? [])
+    .filter((item) => item && item.severity !== "WARNING" && item.message)
+    .map((item) => item.message as string);
 
   return {
     id: formatExamId(raw.id, slug),
@@ -128,8 +252,8 @@ export function mapBackendExamToUi(raw: BackendExam): Exam {
     patientName: raw.patient_name || "-",
     faskes: raw.uploader_name || "Faskes 3T",
     type: slug,
-    aiPositive: predicted === "positive",
-    aiScore: Math.round(probability * 100),
+    aiPositive: predictedRaw === "positive",
+    aiScore: probRaw !== null ? Math.round(probRaw * 100) : 0,
     // Aturan Figma Desktop-6: jika auto-assigned dan belum diverifikasi, faskes tidak melihat nama dokter
     radiologist: autoAssigned && !isVerified ? null : radiologistName,
     autoAssigned,
@@ -140,6 +264,15 @@ export function mapBackendExamToUi(raw: BackendExam): Exam {
     birthDate: raw.birth_date || "2000-01-01",
     gender: raw.gender === "Perempuan" ? "Perempuan" : "Laki-Laki",
     symptoms: raw.symptoms || "-",
-    images,
+    images: rawImages.map(toProxiedImageUrl),
+    examStatus: raw.status,
+    imageQualityStatus,
+    predictionStatus,
+    failureReason: raw.image_quality?.failure_reason ?? raw.ai_result?.failure_reason ?? raw.failure_reason ?? null,
+    abstainReason: raw.ai_result?.abstain_reason ?? raw.ai_prediction?.abstain_reason ?? raw.abstain_reason ?? null,
+    recommendedAction: raw.ai_result?.recommended_action ?? raw.image_quality?.retake_instruction ?? null,
+    qualityScore: raw.image_quality?.quality_score ?? null,
+    qualityIssues,
+    retakeAllowed: raw.retake_allowed ?? (raw.status === "retake_required" || raw.status === "uploaded" || raw.status === "ai_failed"),
   };
 }

@@ -8,11 +8,21 @@ import Dropdown from "@/components/Dropdown";
 import SearchField from "@/components/SearchField";
 import SearchSort from "@/components/SearchSort";
 import { examTypes, type Exam } from "@/data/mock";
+import { formatAiSummary } from "@/lib/mappers";
 
 const toDate = (d: string) => d.split("-").reverse().join("/");
 const labelOf = (e: Exam) => examTypes.find((t) => t.slug === e.type)!.label;
 const result = (e: Exam, positive: boolean) => (positive ? labelOf(e) : `Bukan ${labelOf(e)}`);
-const detected = (positive: boolean | null) => (positive === null ? "Dalam Antrean" : positive ? "Terdeteksi" : "Tidak terdeteksi");
+const detected = (e: Exam) => {
+  if (e.verdictPositive !== null) return e.verdictPositive ? "Terdeteksi" : "Tidak terdeteksi";
+  if (e.predictionStatus === "RETAKE_REQUIRED" || e.examStatus === "retake_required") return "Perlu Retake";
+  return "Dalam Antrean";
+};
+const faskesVerdict = (e: Exam) => {
+  if (e.verdictPositive !== null) return result(e, e.verdictPositive);
+  if (e.predictionStatus === "RETAKE_REQUIRED" || e.examStatus === "retake_required") return "Perlu Retake";
+  return "Dalam Antrean";
+};
 
 // Columns 150/150/200/150/150/150 px at full width (1040px, as in Figma); they shrink together on narrower screens.
 const faskesGrid = "max-w-[1040px] grid-cols-[repeat(2,minmax(0,150fr))_minmax(0,200fr)_repeat(3,minmax(0,150fr))]";
@@ -27,10 +37,10 @@ const kinds = {
     cells: (e: Exam) => [
       e.medicalRecordNo,
       e.patientName,
-      `${result(e, e.aiPositive)} | ${e.aiScore}%`,
+      formatAiSummary(e, labelOf(e)),
       e.radiologist ?? "-",
       e.verifiedAt ? toDate(e.verifiedAt) : "-",
-      e.verdictPositive === null ? "Dalam Antrean" : result(e, e.verdictPositive),
+      faskesVerdict(e),
     ],
     href: faskesHref,
     search: (e: Exam) => `${e.medicalRecordNo} ${e.patientName}`,
@@ -42,10 +52,10 @@ const kinds = {
     cells: (e: Exam) => [
       e.medicalRecordNo,
       e.patientName,
-      `${result(e, e.aiPositive)} | ${e.aiScore}%`,
+      formatAiSummary(e, labelOf(e)),
       e.radiologist ?? "-",
       e.verifiedAt ? toDate(e.verifiedAt) : "-",
-      detected(e.verdictPositive),
+      detected(e),
     ],
     href: faskesHref,
     search: (e: Exam) => `${e.medicalRecordNo} ${e.patientName}`,
@@ -54,7 +64,7 @@ const kinds = {
   antrean: {
     columns: ["ID Rekam Medis", "Jenis Pemeriksaan", "Asal Faskes", "Tanggal Masuk", "Confidence Score AI"],
     grid: "max-w-[872px] grid-cols-[repeat(4,minmax(0,150fr))_minmax(0,200fr)]",
-    cells: (e: Exam) => [e.medicalRecordNo, labelOf(e), e.faskes, toDate(e.submittedAt), `${result(e, e.aiPositive)} | ${e.aiScore}%`],
+    cells: (e: Exam) => [e.medicalRecordNo, labelOf(e), e.faskes, toDate(e.submittedAt), formatAiSummary(e, labelOf(e))],
     href: (e: Exam) => `/radiologi/antrean/${e.id}`,
     search: (e: Exam) => `${e.medicalRecordNo} ${e.faskes}`,
   },
@@ -62,7 +72,7 @@ const kinds = {
   riwayatRadiologi: {
     columns: ["ID Rekam Medis", "Jenis Pemeriksaan", "Hasil Verifikasi", "Asal Faskes", "Tanggal Verifikasi"],
     grid: "max-w-[872px] grid-cols-[repeat(2,minmax(0,150fr))_minmax(0,200fr)_repeat(2,minmax(0,150fr))]",
-    cells: (e: Exam) => [e.medicalRecordNo, labelOf(e), detected(e.verdictPositive), e.faskes, e.verifiedAt ? toDate(e.verifiedAt) : "-"],
+    cells: (e: Exam) => [e.medicalRecordNo, labelOf(e), detected(e), e.faskes, e.verifiedAt ? toDate(e.verifiedAt) : "-"],
     href: (e: Exam) => `/radiologi/riwayat/${e.id}`,
     search: (e: Exam) => `${e.medicalRecordNo} ${e.faskes}`,
   },
@@ -166,11 +176,19 @@ export default function ExamTable({ rows, kind = "faskes", pageSize, tools, type
                 <span className="flex min-w-0 flex-1 items-center gap-1">
                   {typeBar && <span className={`h-[21px] w-1 shrink-0 rounded-sm ${examTypes.find((t) => t.slug === e.type)!.color}`} />}
                   <span className={`grid flex-1 items-center gap-4.5 ${grid}`}>
-                    {cells(e).map((text, i) => (
-                      <span key={i} className="line-clamp-2">
-                        {text}
-                      </span>
-                    ))}
+                    {cells(e).map((text, i) => {
+                      const tone =
+                        text === "Perlu Retake Citra" || text === "Perlu Retake" || text === "Analisis AI Gagal"
+                          ? "font-bold text-[#b91c1c]"
+                          : text === "Belum Konklusif (ABSTAIN)"
+                            ? "font-bold text-secondary-900"
+                            : "";
+                      return (
+                        <span key={i} className={`line-clamp-2 ${tone}`}>
+                          {text}
+                        </span>
+                      );
+                    })}
                   </span>
                 </span>
                 <ChevronRight className="size-5 shrink-0" />
