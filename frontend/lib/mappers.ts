@@ -199,11 +199,15 @@ export function parseExamId(idOrCode: string): number {
   return match ? Number.parseInt(match[1], 10) : Number.NaN;
 }
 
-function toProxiedImageUrl(url: string): string {
+export function toProxiedApiUrl(url: string): string {
   if (url.startsWith("/api/v1/")) {
     return `/api/backend/${url.slice("/api/v1/".length)}`;
   }
   return url;
+}
+
+function toProxiedImageUrl(url: string): string {
+  return toProxiedApiUrl(url);
 }
 
 export function mapBackendExamToUi(raw: BackendExam): Exam {

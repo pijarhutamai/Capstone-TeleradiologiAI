@@ -35,14 +35,22 @@ async function forward(req: NextRequest, context: { params: Promise<{ path: stri
     }
 
     const resType = upstream.headers.get("content-type") ?? "application/json";
-    if (resType.startsWith("image/") || resType.startsWith("application/octet-stream")) {
+    const isBinary =
+      resType.startsWith("image/") ||
+      resType.startsWith("application/octet-stream") ||
+      resType.startsWith("application/pdf") ||
+      resType.startsWith("application/vnd.");
+    if (isBinary) {
       const bin = await upstream.arrayBuffer();
+      const resHeaders = new Headers({
+        "Content-Type": resType,
+        "Cache-Control": "private, no-store",
+      });
+      const disposition = upstream.headers.get("content-disposition");
+      if (disposition) resHeaders.set("Content-Disposition", disposition);
       return new NextResponse(bin, {
         status: upstream.status,
-        headers: {
-          "Content-Type": resType,
-          "Cache-Control": "private, no-store",
-        },
+        headers: resHeaders,
       });
     }
 

@@ -215,17 +215,30 @@ def upgrade() -> None:
     op.create_index(op.f("ix_audit_logs_action"), "audit_logs", ["action"], unique=False)
 
     # 5. Backfill kolom baru untuk baris pemeriksaan lama yang sudah ada
-    op.execute(
-        """
-        UPDATE examinations
-        SET expected_modality = CASE disease_type
-            WHEN 'pneumonia' THEN 'chest_xray'
-            WHEN 'bone_cancer' THEN 'bone_xray'
-            WHEN 'brain_tumor' THEN 'brain_mri'
-        END
-        WHERE expected_modality IS NULL
-        """
-    )
+    if dialect == "postgresql":
+        op.execute(
+            """
+            UPDATE examinations
+            SET expected_modality = CASE disease_type::text
+                WHEN 'pneumonia' THEN 'chest_xray'::modalitytype
+                WHEN 'bone_cancer' THEN 'bone_xray'::modalitytype
+                WHEN 'brain_tumor' THEN 'brain_mri'::modalitytype
+            END
+            WHERE expected_modality IS NULL
+            """
+        )
+    else:
+        op.execute(
+            """
+            UPDATE examinations
+            SET expected_modality = CASE disease_type
+                WHEN 'pneumonia' THEN 'chest_xray'
+                WHEN 'bone_cancer' THEN 'bone_xray'
+                WHEN 'brain_tumor' THEN 'brain_mri'
+            END
+            WHERE expected_modality IS NULL
+            """
+        )
     op.execute(
         """
         UPDATE examinations

@@ -7,7 +7,7 @@ import Button from "@/components/Button";
 import { useDrafts } from "@/components/DraftProvider";
 import { field, label } from "@/components/fieldStyles";
 import Modal from "@/components/Modal";
-import { extractApiErrorMessage, formatExamId, type BackendExam } from "@/lib/mappers";
+import { extractApiErrorMessage, formatExamId, toProxiedApiUrl, type BackendExam } from "@/lib/mappers";
 
 const panel = "rounded-lg border border-neutral-300 p-3";
 
@@ -269,7 +269,7 @@ export default function BuatForm({ type, draftsHref }: Props) {
                       <span className="flex shrink-0 items-center gap-2.5 text-b4">
                         {Math.round(sf.size / 1024)} KB
                         {sf.url && (
-                          <a href={sf.url} download={sf.name} aria-label={`Unduh ${sf.name}`}>
+                          <a href={toProxiedApiUrl(sf.url)} download={sf.name} aria-label={`Unduh ${sf.name}`}>
                             <Download className="size-5" />
                           </a>
                         )}

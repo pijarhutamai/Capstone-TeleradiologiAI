@@ -2,7 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import type { Exam } from "@/data/mock";
-import { mapBackendExamToUi, parseExamId, type BackendExam } from "@/lib/mappers";
+import { extractApiErrorMessage, mapBackendExamToUi, parseExamId, type BackendExam } from "@/lib/mappers";
 
 type VerifyPayload = {
   decision: "accept" | "reject" | "modify";
@@ -69,7 +69,7 @@ export function VerificationProvider({ children }: { children: ReactNode }) {
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(typeof body.detail === "string" ? body.detail : "Gagal menyimpan hasil verifikasi");
+      throw new Error(extractApiErrorMessage(body.detail, "Gagal menyimpan hasil verifikasi"));
     }
     const updated = mapBackendExamToUi(body as BackendExam);
     setExams((current) => current.map((e) => (e.id === updated.id ? updated : e)));
